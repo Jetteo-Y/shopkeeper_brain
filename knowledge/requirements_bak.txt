@@ -1,0 +1,17 @@
+--extra-index-url https://download.pytorch.org/whl/cu131
+
+torch
+torchvisoin
+
+minio
+langchain-openai
+langgraph
+grandalf
+pymilvus[milvus_lite]
+pymilvus[model]
+sentence-transformers
+neo4j
+pymongo
+mineru[all]
+openai-agents
+grandalf

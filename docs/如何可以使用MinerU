@@ -1,0 +1,29 @@
+先在当前 .venv 创建一个 bin：
+
+New-Item -ItemType Directory -Force "$env:VIRTUAL_ENV\Lib\bin"
+
+然后：
+
+$env:CUDA_PATH="$env:VIRTUAL_ENV\Lib"
+
+检查：
+
+$env:CUDA_PATH
+
+应该类似：
+
+D:\TTWork\Projects\AgentStudy\shopkeeper_brain\knowledge\.venv\Lib
+
+然后测试 TurboMind：
+
+python -c "import lmdeploy.turbomind; print('TurboMind OK')"
+
+如果输出：
+
+TurboMind OK
+
+说明这个问题解决了。
+
+这个方法不是我随便绕过去的，LMDeploy 官方 Issue 给出的临时解决方案就是：让 CUDA_PATH 指向一个存在 bin 子目录的位置，因为真正需要的 CUDA DLL 已经可以由 PyTorch 的 torch\lib 提供。
+
+最后重新跑 MinerU。

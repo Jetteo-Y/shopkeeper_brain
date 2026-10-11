@@ -1,0 +1,12 @@
+--extra-index-url https://download.pytorch.org/whl/cu131
+
+torch
+torchvisoin
+
+minio
+langchain-openai
+langgraph
+sentence-transformers
+neo4j
+pymongo
+openai-agents
