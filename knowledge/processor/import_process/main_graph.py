@@ -59,6 +59,8 @@ if __name__ == '__main__':
 
     setup_logging()
 
+
+
     import_file_path = r"D:\TTWork\Projects\AgentStudy\shopkeeper_brain\knowledge\processor\import_process\import_temp_dir\个人受理证明.pdf"
     file_dir = r"D:\TTWork\Projects\AgentStudy\shopkeeper_brain\knowledge\processor\import_process\output_temp_dir"
     final_state = run_import_graph(import_file_path = import_file_path, file_dir = file_dir)

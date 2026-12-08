@@ -1,9 +1,11 @@
+import os
 from pathlib import Path
 import re
-from typing import Tuple
+from typing import Tuple, List
 from urllib.parse import unquote
 
 from knowledge.processor.import_process.base import BaseNode
+from knowledge.processor.import_process.config import get_config
 from knowledge.processor.import_process.exceptions import ValidationError, FileProcessingError
 from knowledge.processor.import_process.state import ImportGraphState
 
@@ -24,7 +26,7 @@ class MarkDownImageNode(BaseNode):
             return state
 
         # 2.扫描处理markdown图片
-        self._scan_and_filter_images(md_content,md_path_obj,img_dir)
+        target_images_context = self._scan_and_filter_images(md_content,md_path_obj,img_dir)
         # 3.用VLM给图片生成图片描述(摘要）
 
         # 4.将图片上传到minio
@@ -33,30 +35,11 @@ class MarkDownImageNode(BaseNode):
 
         # 6.返回state
         # TODO: 处理markdown图片
-        print(f"处理markdown图片，状态：{state}")
-        return state
+        # print(f"处理markdown图片，状态：{state}")
+        # return state
+        return {"result": target_images_context}
 
     def _get_img_md_content(self, state: ImportGraphState) -> Tuple[str, Path, Path]:
-        """
-        获取markdown图片内容
-        :param state:
-        :return:
-        """
-        # 1.获取md_patn
-        md_path = state.get('md_path','')
-
-        if not md_path:
-            raise ValidationError("md文件不存在", self.name)
-
-        md_path_obj = Path(md_path)
-
-        if not md_path_obj.exists():
-            raise FileProcessingError("md文件路径无效", self.name)
-
-        with open(md_path_obj,"r",encoding="utf-8") as f:
-            md_content = f.read()
-
-        # 2.获取
         """
         获取markdown图片内容
         :param state:
@@ -81,7 +64,7 @@ class MarkDownImageNode(BaseNode):
 
         return md_content,md_path_obj,img_dir
 
-    def _scan_and_filter_images(self, md_content: str, md_path_obj: Path, img_dir: Path):
+    def _scan_and_filter_images_ai(self, md_content: str, md_path_obj: Path, img_dir: Path):
         """
         扫描处理markdown图片
         扫描并处理图片
@@ -178,6 +161,124 @@ class MarkDownImageNode(BaseNode):
 
 
     # 视频教学方法------------------------------------------------------------------------------------------------
-    def _extract_img_context_with_limit(self, md_content: str, img_name: str, max_chars=200):
+    def _scan_and_filter_images(self, md_content: str, md_path_obj: Path, image_dir: str)-> List[
+        Tuple[str,str,Tuple[str, str, str]]]:
+
+
+        self.log_step("Step2",f"扫描图片文件目录{image_dir}")
+
+        config = get_config()
+
+        target_images_context = []
+        # 1.遍历图片文件目录
+        for file_name in os.listdir(image_dir):
+            file_ext = os.path.splitext(file_name)[1]
+            if file_ext.lower() not in config.image_extensions:
+                continue
+
+            img_path = str(image_dir / file_name)
+
+            img_context = self._find_img_context_with_limit(md_content, file_name, config.img_max_content_length)
+
+            if not img_context:
+                self.logger.warning(f"未在 Markdown 中匹配到图片引用，跳过：{file_name}")
+                continue
+            primary_img_context = img_context[0]
+
+            target_images_context.append((file_name, img_path, primary_img_context))
+
+        self.logger.info(f"扫描图片文件目录完成，共找到{len(target_images_context)}张图片")
+        return target_images_context
+
+
+    def _find_img_context_with_limit(self, md_content: str, img_name: str, max_chars=200) -> List[Tuple[str, str, str]]:
 #         1.定义正则的规则
         re_pattern = re.compile(r"!\[.*?\]\(.*?" + re.escape(img_name) + r".*?\)")
+
+        imgs_context = []
+
+        # 2.遍历每一行 查看是否满足图片的正则规则
+        md_lines = md_content.split("\n")
+        for line_idx, line in enumerate(md_lines):
+            if not re_pattern.match(line):
+                continue
+
+            # 找到了 定位这张图片最近的标题，提取上文内容
+            head_title = ""
+            head_index = -1
+            for i in range(line_idx - 1, -1, -1):
+                if re.match(r"^#{1,6}\s+", md_lines[i]):
+                    head_title = md_lines[i]
+                    head_index = i
+                    break
+            pre_content_start_index = head_index + 1
+            pre_content = md_lines[pre_content_start_index:line_idx]
+            img_pre_context = self._extract_img_context_with_limit(pre_content, max_chars, direction= "front")
+
+            # 找到这张图片最近的标题，提取下文内容
+            next_title = ""
+            next_index = len(md_lines)
+            for i in range(line_idx + 1, next_index):
+                if re.match(r"^#{1,6}\s+", md_lines[i]):
+                    next_title = md_lines[i]
+                    next_index = i
+                    break
+            next_content_start_index = line_idx + 1
+            next_content = md_lines[next_content_start_index:next_index]
+            img_next_context = self._extract_img_context_with_limit(next_content, max_chars, direction= "back")
+
+            imgs_context.append((head_title, img_pre_context, img_next_context))
+
+        return imgs_context
+
+    def _extract_img_context_with_limit(self, lines: list[str], max_chars: int, direction: str) -> str:
+        current_paragraph = []
+        final_paragraph = []
+
+        for line in lines:
+            clen_strip = line.strip()
+            if not clen_strip:
+                if current_paragraph:
+                    final_paragraph.append("\n".join(current_paragraph))
+                    current_paragraph = []
+            else:
+                if re.match(r"^!\[.*?\]\(.*?\)$", clen_strip):
+                    if current_paragraph:
+                        final_paragraph.append("\n".join(current_paragraph))
+                        current_paragraph = []
+                    continue
+                current_paragraph.append(line)
+
+        if current_paragraph:
+            final_paragraph.append("\n".join(current_paragraph))
+
+
+        if direction == "front":
+            final_paragraph.reverse()
+
+
+        # 判断长度
+        total = 0
+        selected = []
+        for paragraph in final_paragraph:
+            para_len = len(paragraph)
+
+            if total + para_len > max_chars and selected:
+                break
+            selected.append(paragraph)
+            total += para_len
+
+        if direction == "front":
+            selected.reverse()
+        return "\n\n".join(selected)
+
+
+
+if __name__ == '__main__':
+    img_md_node = MarkDownImageNode()
+    state = {
+        "md_path" : r"D:\TTWork\Projects\AgentStudy\shopkeeper_brain\knowledge\processor\import_process\output_temp_dir\个人受理证明\hybrid_auto\个人受理证明.md"
+    }
+    result = img_md_node.process(state)
+
+    print(result.get('result'))
