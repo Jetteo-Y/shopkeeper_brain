@@ -1,10 +1,17 @@
+import base64
+import logging
 import os
-from pathlib import Path
 import re
-from typing import Tuple, List
+import time
+from collections import deque
+from pathlib import Path
+from typing import Tuple, List, Deque
 from urllib.parse import unquote
 
-from knowledge.processor.import_process.base import BaseNode
+from langchain_openai import OpenAI
+from openai import OpenAI
+
+from knowledge.processor.import_process.base import BaseNode, setup_logging
 from knowledge.processor.import_process.config import get_config
 from knowledge.processor.import_process.exceptions import ValidationError, FileProcessingError
 from knowledge.processor.import_process.state import ImportGraphState
@@ -18,6 +25,8 @@ class MarkDownImageNode(BaseNode):
 
     def process(self, state: ImportGraphState) -> ImportGraphState:
 
+        config = get_config()
+
         # 1.处理文件路径（1.1md内容 1.2md的path 1.3图片目录）
         md_content,md_path_obj,img_dir = self._get_img_md_content(state)
         if not img_dir.exists():
@@ -28,6 +37,7 @@ class MarkDownImageNode(BaseNode):
         # 2.扫描处理markdown图片
         target_images_context = self._scan_and_filter_images(md_content,md_path_obj,img_dir)
         # 3.用VLM给图片生成图片描述(摘要）
+        images_summaries = self._extract_img_summary(md_path_obj.stem, target_images_context, config)
 
         # 4.将图片上传到minio
 
@@ -37,7 +47,7 @@ class MarkDownImageNode(BaseNode):
         # TODO: 处理markdown图片
         # print(f"处理markdown图片，状态：{state}")
         # return state
-        return {"result": target_images_context}
+        return {"img_context": target_images_context,"images_summaries": images_summaries}
 
     def _get_img_md_content(self, state: ImportGraphState) -> Tuple[str, Path, Path]:
         """
@@ -273,12 +283,130 @@ class MarkDownImageNode(BaseNode):
         return "\n\n".join(selected)
 
 
+    def _extract_img_summary(self , document_title : str, target_img_context: List[Tuple[str,str,Tuple[str, str, str]]], config):
+        self.log_step("step3", "提取图片摘要")
+
+        summaries = {}
+        request_timestamps: Deque[float] = deque()
+        try:
+            client = OpenAI(
+                api_key=config.openai_api_key,
+                base_url=config.openai_api_base
+            )
+        except Exception as e:
+            logging.error(f"初始化 OpenAI 客户端失败: {e}")
+            return summaries
+
+        for img_name, img_path, img_context in target_img_context:
+            # 限流
+            # self._enforce_rate_limit(request_timestamps, config.requests_per_minute, 60)
+
+
+            summary = self._extract_img_summary_with_openai(client, img_name, img_path, img_context, document_title, config)
+            summaries[img_name] = summary
+
+        logging.info(f"提取图片摘要完成，共提取{len(summaries)}张图片的摘要")
+        return summaries
+
+    def _enforce_rate_limit(
+            self,
+            request_timestamps: Deque[float],
+            max_requests: int,
+            window_seconds: int = 60
+    ):
+        """
+        强制执行 API 请求速率限制。
+
+        Args:
+            request_timestamps (Deque[float]): 请求时间戳队列。
+            max_requests (int): 窗口内最大请求数。
+            window_seconds (int, optional): 时间窗口大小（秒）。
+        """
+        current_time = time.time()
+
+        # 移除窗口外的时间戳
+        while request_timestamps and current_time - request_timestamps[0] >= window_seconds:
+            request_timestamps.popleft()
+
+        # 达到上限则等待
+        if len(request_timestamps) >= max_requests:
+            sleep_duration = window_seconds - (current_time - request_timestamps[0])
+            if sleep_duration > 0:
+                self.logger.info(f"达到速率限制，暂停 {sleep_duration:.2f} 秒...")
+                time.sleep(sleep_duration)
+
+            current_time = time.time()
+            while request_timestamps and current_time - request_timestamps[0] >= window_seconds:
+                request_timestamps.popleft()
+
+        request_timestamps.append(current_time)
+
+
+
+    def _extract_img_summary_with_openai(self, client, img_name, img_path, img_context, document_title, config) -> str:
+        section_title, pre_context, next_context = img_context
+
+        context_parts = []
+        if section_title:
+            context_parts.append(section_title)
+        if pre_context:
+            context_parts.append(pre_context)
+        if next_context:
+            context_parts.append(next_context)
+
+        final_context = "\n".join(context_parts) if context_parts else "暂无可用上下文"
+
+        image_data = ""
+        try:
+            with open(img_path, "rb") as f:
+                image_data = base64.b64encode(f.read()).decode("utf-8")
+        except Exception as e:
+            return "图片读取失败"
+
+
+
+        # 5. 调用 VLM
+        try:
+            response = client.chat.completions.create(
+                model=config.vl_model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "任务：为 Markdown 文档中的图片生成一个简短的中文标题。\n"
+                                    "背景信息：\n"
+                                    f'1. 所属文档标题："{document_title}"\n'
+                                    f"2. 图片上下文：{final_context}\n"
+                                    "请结合图片视觉内容和上述上下文信息，用中文简要总结这张图片的内容，"
+                                    '生成一个精准的中文标题（不要包含"图片"二字）。'
+                                ),
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:image/jpeg;base64,{image_data}"
+                                },
+                            },
+                        ],
+                    },
+                ],
+            )
+            summary = response.choices[0].message.content.strip().replace("\n", " ")
+            return summary
+        except Exception as e:
+            self.logger.warning(f"图片摘要生成失败 {img_path}: {e}")
+            return "图片描述"
+
 
 if __name__ == '__main__':
+    setup_logging()
     img_md_node = MarkDownImageNode()
     state = {
         "md_path" : r"D:\TTWork\Projects\AgentStudy\shopkeeper_brain\knowledge\processor\import_process\output_temp_dir\个人受理证明\hybrid_auto\个人受理证明.md"
     }
     result = img_md_node.process(state)
 
-    print(result.get('result'))
+    print(result.get('images_summaries'))
